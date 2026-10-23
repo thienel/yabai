@@ -279,7 +279,9 @@ static int scripting_addition_perform_validation(void)
     }
 
     if (string_equals(version, OSAX_VERSION)) {
-        if ((attrib & OSAX_ATTRIB_ALL) == OSAX_ATTRIB_ALL) {
+        NSOperatingSystemVersion os_version = [[NSProcessInfo processInfo] operatingSystemVersion];
+        uint32_t required_attrib = os_version.majorVersion == 27 ? OSAX_ATTRIB_GOLDEN_GATE : OSAX_ATTRIB_ALL;
+        if ((attrib & required_attrib) == required_attrib) {
             notify("scripting-addition", "payload v%s", version);
             return 0;
         }
@@ -428,8 +430,11 @@ static bool scripting_addition_send_bytes(char *bytes, int length)
     if (socket_open(&sockfd)) {
         if (socket_connect(sockfd, g_sa_socket_file)) {
             if (send(sockfd, bytes, length, 0) != -1) {
-                recv(sockfd, &dummy, 1, 0);
-                result = true;
+                int received = recv(sockfd, &dummy, 1, 0);
+                result = (bytes[sizeof(int16_t)] == SA_OPCODE_SPACE_FOCUS ||
+                          bytes[sizeof(int16_t)] == SA_OPCODE_SPACE_MOVE)
+                       ? received == 1 && dummy == 1
+                       : true;
             }
         }
 

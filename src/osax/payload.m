@@ -242,7 +242,10 @@ static bool verify_os_version(NSOperatingSystemVersion os_version)
 
     NSLog(@"[yabai-sa] spaces functionality is only supported on macOS Big Sur 11.0.0+, Monterey 12.0.0+, Ventura 13.0.0+, Sonoma 14.0.0+, and Sequoia 15.0");
 #elif __arm64__
-    if (os_version.majorVersion == 12) {
+    if (os_version.majorVersion == 27) {
+        macOSSequoia = true;
+        return true; // Golden Gate 27.0
+    } else if (os_version.majorVersion == 12) {
         return true; // Monterey 12.0
     } else if (os_version.majorVersion == 13) {
         return true; // Ventura 13.0
@@ -431,8 +434,8 @@ static inline id display_space_for_display_uuid(CFStringRef display_uuid)
             id display_source_space = get_ivar_value(display_space, "_currentSpace");
             uint64_t sid = get_space_id(display_source_space);
             CFStringRef uuid = SLSCopyManagedDisplayForSpace(SLSMainConnectionID(), sid);
-            bool match = CFEqual(uuid, display_uuid);
-            CFRelease(uuid);
+            bool match = uuid && CFEqual(uuid, display_uuid);
+            if (uuid) CFRelease(uuid);
             if (match) {
                 result = display_space;
                 break;
@@ -457,9 +460,9 @@ static inline id display_space_for_space_with_id(uint64_t space_id)
     return nil;
 }
 
-static void do_space_move(char *message)
+static bool do_space_move(char *message)
 {
-    if (dock_spaces == nil || dp_desktop_picture_manager == nil || move_space_fp == 0) return;
+    if (dock_spaces == nil || dp_desktop_picture_manager == nil || move_space_fp == 0) return false;
 
     uint64_t source_space_id, dest_space_id, source_prev_space_id;
     unpack(source_space_id);
@@ -470,18 +473,32 @@ static void do_space_move(char *message)
     unpack(focus_dest_space);
 
     CFStringRef source_display_uuid = SLSCopyManagedDisplayForSpace(SLSMainConnectionID(), source_space_id);
+    if (!source_display_uuid) return false;
+
     id source_space = space_for_display_with_id(source_display_uuid, source_space_id);
     id source_display_space = display_space_for_display_uuid(source_display_uuid);
 
     CFStringRef dest_display_uuid = SLSCopyManagedDisplayForSpace(SLSMainConnectionID(), dest_space_id);
+    if (!dest_display_uuid) {
+        CFRelease(source_display_uuid);
+        return false;
+    }
+
     id dest_space = space_for_display_with_id(dest_display_uuid, dest_space_id);
-    unsigned dest_display_id = ((unsigned (*)(id, SEL, id)) objc_msgSend)(dock_spaces, @selector(displayIDForSpace:), dest_space);
     id dest_display_space = display_space_for_display_uuid(dest_display_uuid);
+    id new_source_space = source_prev_space_id ? space_for_display_with_id(source_display_uuid, source_prev_space_id) : nil;
+    if (!source_space || !source_display_space || !dest_space || !dest_display_space ||
+        (source_prev_space_id && !new_source_space)) {
+        CFRelease(source_display_uuid);
+        CFRelease(dest_display_uuid);
+        return false;
+    }
+
+    unsigned dest_display_id = ((unsigned (*)(id, SEL, id)) objc_msgSend)(dock_spaces, @selector(displayIDForSpace:), dest_space);
 
     if (source_prev_space_id) {
         NSArray *ns_source_space = @[ @(source_space_id) ];
         NSArray *ns_dest_space = @[ @(source_prev_space_id) ];
-        id new_source_space = space_for_display_with_id(source_display_uuid, source_prev_space_id);
         SLSShowSpaces(SLSMainConnectionID(), (__bridge CFArrayRef) ns_dest_space);
         SLSHideSpaces(SLSMainConnectionID(), (__bridge CFArrayRef) ns_source_space);
         SLSManagedDisplaySetCurrentSpace(SLSMainConnectionID(), source_display_uuid, source_prev_space_id);
@@ -510,6 +527,7 @@ static void do_space_move(char *message)
 
     CFRelease(source_display_uuid);
     CFRelease(dest_display_uuid);
+    return true;
 }
 
 typedef void (*remove_space_call)(id space, id display_space, id dock_spaces, uint64_t space_id1, uint64_t space_id2);
@@ -521,10 +539,16 @@ static void do_space_destroy(char *message)
     unpack(space_id);
 
     CFStringRef display_uuid = SLSCopyManagedDisplayForSpace(SLSMainConnectionID(), space_id);
+    if (!display_uuid) return;
+
     uint64_t active_space_id = SLSManagedDisplayGetCurrentSpace(SLSMainConnectionID(), display_uuid);
 
     id space = space_for_display_with_id(display_uuid, space_id);
     id display_space = display_space_for_display_uuid(display_uuid);
+    if (!space || !display_space) {
+        CFRelease(display_uuid);
+        return;
+    }
 
     dispatch_sync(dispatch_get_main_queue(), ^{
         ((remove_space_call) remove_space_fp)(space, display_space, dock_spaces, space_id, space_id);
@@ -533,7 +557,7 @@ static void do_space_destroy(char *message)
     if (active_space_id == space_id) {
         uint64_t dest_space_id = SLSManagedDisplayGetCurrentSpace(SLSMainConnectionID(), display_uuid);
         id dest_space = space_for_display_with_id(display_uuid, dest_space_id);
-        set_ivar_value(display_space, "_currentSpace", [dest_space retain]);
+        if (dest_space) set_ivar_value(display_space, "_currentSpace", [dest_space retain]);
     }
 
     CFRelease(display_uuid);
@@ -547,49 +571,74 @@ static void do_space_create(char *message)
     unpack(space_id);
 
     CFStringRef __block display_uuid = SLSCopyManagedDisplayForSpace(SLSMainConnectionID(), space_id);
+    if (!display_uuid) return;
+
     dispatch_sync(dispatch_get_main_queue(), ^{
         id new_space = macOSSequoia
                      ? [[objc_getClass("ManagedSpace") alloc] init]
                      : [[objc_getClass("Dock.ManagedSpace") alloc] init];
         id display_space = display_space_for_display_uuid(display_uuid);
-        asm__call_add_space(new_space, display_space, add_space_fp);
+        if (new_space && display_space) {
+            asm__call_add_space(new_space, display_space, add_space_fp);
+        } else {
+            [new_space release];
+        }
         CFRelease(display_uuid);
     });
 }
 
-static void do_space_focus(char *message)
+static bool do_space_focus(char *message)
 {
-    if (dock_spaces == nil) return;
+    if (dock_spaces == nil) return false;
 
     uint64_t dest_space_id;
     unpack(dest_space_id);
+    if (!dest_space_id) return false;
 
-    if (dest_space_id) {
-        CFStringRef dest_display = SLSCopyManagedDisplayForSpace(SLSMainConnectionID(), dest_space_id);
-        id source_space = macOSSequoia
-                        ? ((id (*)(id, SEL, CFStringRef)) objc_msgSend)(dock_spaces, @selector(currentSpaceForDisplayUUID:), dest_display)
-                        : ((id (*)(id, SEL, CFStringRef)) objc_msgSend)(dock_spaces, @selector(currentSpaceforDisplayUUID:), dest_display);
+    CFStringRef dest_display = SLSCopyManagedDisplayForSpace(SLSMainConnectionID(), dest_space_id);
+    if (!dest_display) return false;
+
+    id source_space = nil;
+    if (macOSSequoia && [dock_spaces respondsToSelector:@selector(currentSpaceForDisplayUUID:)]) {
+        source_space = ((id (*)(id, SEL, CFStringRef)) objc_msgSend)(dock_spaces, @selector(currentSpaceForDisplayUUID:), dest_display);
+    } else if (!macOSSequoia && [dock_spaces respondsToSelector:@selector(currentSpaceforDisplayUUID:)]) {
+        source_space = ((id (*)(id, SEL, CFStringRef)) objc_msgSend)(dock_spaces, @selector(currentSpaceforDisplayUUID:), dest_display);
+    }
+
+    if (!source_space && [dock_spaces respondsToSelector:@selector(currentSpaceForDisplay:)]) {
+        uint32_t did = 0;
+        if ([dock_spaces respondsToSelector:@selector(displayForSPID:)]) {
+            did = ((uint32_t (*)(id, SEL, uint64_t)) objc_msgSend)(dock_spaces, @selector(displayForSPID:), dest_space_id);
+        }
+        if (did) {
+            source_space = ((id (*)(id, SEL, uint32_t)) objc_msgSend)(dock_spaces, @selector(currentSpaceForDisplay:), did);
+        }
+    }
+
+    bool result = false;
+    if (source_space) {
         uint64_t source_space_id = get_space_id(source_space);
-
-        if (source_space_id != dest_space_id) {
+        if (source_space_id == dest_space_id) {
+            result = true;
+        } else {
             id dest_space = space_for_display_with_id(dest_display, dest_space_id);
-            if (dest_space != nil) {
-                id display_space = display_space_for_space_with_id(source_space_id);
-                if (display_space != nil) {
-                    NSArray *ns_source_space = @[ @(source_space_id) ];
-                    NSArray *ns_dest_space = @[ @(dest_space_id) ];
-                    SLSShowSpaces(SLSMainConnectionID(), (__bridge CFArrayRef) ns_dest_space);
-                    SLSHideSpaces(SLSMainConnectionID(), (__bridge CFArrayRef) ns_source_space);
-                    SLSManagedDisplaySetCurrentSpace(SLSMainConnectionID(), dest_display, dest_space_id);
-                    set_ivar_value(display_space, "_currentSpace", [dest_space retain]);
-                    [ns_dest_space release];
-                    [ns_source_space release];
-                }
+            id display_space = display_space_for_space_with_id(source_space_id);
+            if (dest_space && display_space) {
+                NSArray *ns_source_space = @[ @(source_space_id) ];
+                NSArray *ns_dest_space = @[ @(dest_space_id) ];
+                SLSShowSpaces(SLSMainConnectionID(), (__bridge CFArrayRef) ns_dest_space);
+                SLSHideSpaces(SLSMainConnectionID(), (__bridge CFArrayRef) ns_source_space);
+                SLSManagedDisplaySetCurrentSpace(SLSMainConnectionID(), dest_display, dest_space_id);
+                set_ivar_value(display_space, "_currentSpace", [dest_space retain]);
+                result = SLSManagedDisplayGetCurrentSpace(SLSMainConnectionID(), dest_display) == dest_space_id;
+                [ns_dest_space release];
+                [ns_source_space release];
             }
         }
-
-        CFRelease(dest_display);
     }
+
+    CFRelease(dest_display);
+    return result;
 }
 
 static void do_window_scale(char *message)
@@ -962,7 +1011,8 @@ static void handle_message(int sockfd, char *message)
         do_handshake(sockfd);
     } break;
     case SA_OPCODE_SPACE_FOCUS: {
-        do_space_focus(message);
+        char result = do_space_focus(message) ? 1 : 0;
+        send(sockfd, &result, 1, 0);
     } break;
     case SA_OPCODE_SPACE_CREATE: {
         do_space_create(message);
@@ -971,7 +1021,8 @@ static void handle_message(int sockfd, char *message)
         do_space_destroy(message);
     } break;
     case SA_OPCODE_SPACE_MOVE: {
-        do_space_move(message);
+        char result = do_space_move(message) ? 1 : 0;
+        send(sockfd, &result, 1, 0);
     } break;
     case SA_OPCODE_WINDOW_MOVE: {
         do_window_move(message);
