@@ -1,3 +1,11 @@
+## About this fork
+
+This repository is **thienel's fork** of [asmvik/yabai](https://github.com/asmvik/yabai), a macOS tiling window manager based on binary space partitioning.
+
+The fork contains experimental macOS 27 support and a dedicated [installation and troubleshooting guide](doc/macos-27.md). Consult that guide for fork-specific builds and limitations. General behavior, attribution and licensing are documented below; links to upstream releases refer to upstream builds.
+
+---
+
 <!-- Please be careful editing the below HTML, as GitHub is quite finicky with anything that looks like an HTML tag in GitHub Flavored Markdown. -->
 <p align="center">
   <img width="75%" src="assets/banner/banner.svg" alt="Banner">
